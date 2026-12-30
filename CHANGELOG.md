@@ -4,6 +4,18 @@ All notable changes to SLC. Versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-30
+
+### Added
+- **Linux: real backlight control for displays behind a DisplayPort MST hub**, such as most docks. Until now SLC dimmed them
+  with gamma only.
+
+### Fixed
+- **Linux: displays that ignore brightness commands**, as some do in their sRGB mode, are now dimmed with gamma alone. SLC
+  took them for backlight-controlled, so they dimmed too little. After changing the mode, run `slc reload`.
+
+No changes on Windows: this release has no `slc.exe`; keep using 1.5.4.
+
 ## [1.7.1] - 2026-11-25
 
 ### Fixed

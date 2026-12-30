@@ -95,7 +95,11 @@ slc reload
 ```
 
 Without it SLC dims with gamma alone. Displays whose driver doesn't link its i2c bus (`/sys/class/drm/*/ddc`), which
-includes NVIDIA's proprietary driver and DisplayPort MST hubs, are gamma-only too.
+includes NVIDIA's proprietary driver, are gamma-only too. So are identical displays without serial numbers on a
+DisplayPort MST hub (most docks), because SLC can't tell them apart.
+
+Some picture modes, often sRGB, lock a monitor's brightness. SLC notices when it changes the brightness and uses gamma
+for that display; after choosing another mode in the monitor's menu, run `slc reload`.
 
 ```
 slc set 40            slc set -5 -d DP-2       slc warmth 3400       slc auto

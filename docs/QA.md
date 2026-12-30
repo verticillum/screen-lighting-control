@@ -90,3 +90,9 @@ Run on a real Windows machine before tagging a release. ✅ = verified for v1.0.
   sent without errors
 - ✅ Warmth visibly works (checked by the owner, no sensor)
 - ⚠️ Not exercised: the fallback for one unsupported display
+
+## Linux 1.8.0 (2026-12-30, Hyprland, ThinkPad T15 Gen 2 on a ThinkPad USB-C Dock Gen2, 2 × Lenovo T2254pC over MST)
+- ✅ Both displays "backlight + gamma"; each backlight changes alone, read back over DDC by a separate program
+- ✅ sRGB mode (locks brightness): falls back to "gamma"; back to backlight after another mode and `slc reload`
+- ✅ Panic returns both backlights to 100%
+- ⚠️ Not observed: unplugging and replugging the dock; identical displays without serial numbers (unit test only)
