@@ -3,6 +3,7 @@
 
 use crate::engine::{from_device, to_device};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
@@ -14,7 +15,12 @@ use std::time::Duration;
 
 const DRM: &str = "/sys/class/drm";
 const I2C_SLAVE: libc::c_ulong = 0x0703;
+const I2C_RDWR: libc::c_ulong = 0x0707;
+const I2C_M_RD: u16 = 1;
 const DDC_ADDRESS: u8 = 0x37;
+const EDID_ADDRESS: u16 = 0x50;
+/// The EDID's first block: maker, model and serial number.
+const EDID_BLOCK: usize = 128;
 const VCP_BRIGHTNESS: u8 = 0x10;
 /// Displays need this long to prepare an answer, or to take a command.
 const DDC_WAIT: Duration = Duration::from_millis(50);
@@ -154,8 +160,13 @@ fn worker(jobs: &Receiver<Job>, report: impl Fn(Event)) {
         }
         for (name, level) in levels {
             if let Some(d) = devices.get_mut(&name) {
-                if d.set(level).is_err() {
-                    report(Event::Failed { name });
+                match d.set(level) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::Unsupported => {
+                        devices.remove(&name);
+                        report(Event::Probed { name, level: None });
+                    }
+                    Err(_) => report(Event::Failed { name }),
                 }
             }
         }
@@ -178,9 +189,10 @@ impl Device {
             OpenOptions::new().write(true).open(&file).ok()?;
             return Some((Device::Panel { file, max }, from_device(now, 0, max)));
         }
-        let bus = fs::canonicalize(dir.join("ddc")).ok()?;
-        let dev = Path::new("/dev").join(bus.file_name()?);
-        let mut bus = OpenOptions::new().read(true).write(true).open(dev).ok()?;
+        let mut bus = match fs::canonicalize(dir.join("ddc")) {
+            Ok(bus) => open_bus(bus.file_name()?).ok()?,
+            Err(_) => mst_bus(&dir)?,
+        };
         // SAFETY: I2C_SLAVE takes the address by value.
         if unsafe { libc::ioctl(bus.as_raw_fd(), I2C_SLAVE as _, DDC_ADDRESS as libc::c_ulong) } < 0 {
             return None;
@@ -195,6 +207,13 @@ impl Device {
                 let v = to_device(level, 0, *max);
                 if v != *last {
                     attempt(|| ddc_set(bus, v as u16))?;
+                    // Some picture modes (often sRGB) lock brightness: the display accepts the command and
+                    // ignores it.
+                    if attempt(|| moved(ddc_get(bus), *last))
+                        .is_err_and(|e| e.kind() == ErrorKind::Unsupported)
+                    {
+                        return Err(ErrorKind::Unsupported.into());
+                    }
                     *last = v;
                 }
                 Ok(())
@@ -203,6 +222,65 @@ impl Device {
             Device::Panel { file, max } => fs::write(file, to_device(level, 1, (*max).max(1)).to_string()),
         }
     }
+}
+
+fn open_bus(name: &OsStr) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).open(Path::new("/dev").join(name))
+}
+
+/// The i2c bus of a display behind a DisplayPort MST hub (most docks). The kernel doesn't link it to the
+/// connector, so it is found by the display's EDID.
+fn mst_bus(connector_dir: &Path) -> Option<File> {
+    let edid_of = |dir: &Path| first_block(&fs::read(dir.join("edid")).ok()?);
+    let connected: Vec<_> =
+        drm_entries().iter().filter(|(_, p)| is_connected(p)).filter_map(|(_, p)| edid_of(p)).collect();
+    let edid = edid_of(connector_dir).filter(|e| is_unique(e, &connected))?;
+    fs::read_dir("/sys/class/i2c-dev").ok()?.flatten().find_map(|e| {
+        let name = fs::read_to_string(e.path().join("device/name")).ok()?;
+        if name.trim() != "DPMST" {
+            return None;
+        }
+        let bus = open_bus(&e.file_name()).ok()?;
+        (attempt(|| read_edid(&bus)).ok()? == edid).then_some(bus)
+    })
+}
+
+fn first_block(edid: &[u8]) -> Option<[u8; EDID_BLOCK]> {
+    edid.get(..EDID_BLOCK)?.try_into().ok()
+}
+
+/// Identical displays that report no serial number can't be told apart: better gamma than the wrong backlight.
+fn is_unique(edid: &[u8; EDID_BLOCK], connected: &[[u8; EDID_BLOCK]]) -> bool {
+    connected.iter().filter(|e| *e == edid).count() == 1
+}
+
+#[repr(C)]
+struct I2cMessage {
+    address: u16,
+    flags: u16,
+    len: u16,
+    buf: *mut u8,
+}
+
+#[repr(C)]
+struct I2cTransfer {
+    messages: *mut I2cMessage,
+    count: u32,
+}
+
+/// Offset and data go in one transfer: as two, some displays continue where the last read ended.
+fn read_edid(bus: &File) -> io::Result<[u8; EDID_BLOCK]> {
+    let (mut offset, mut edid) = ([0u8], [0u8; EDID_BLOCK]);
+    let mut messages = [
+        I2cMessage { address: EDID_ADDRESS, flags: 0, len: 1, buf: offset.as_mut_ptr() },
+        I2cMessage { address: EDID_ADDRESS, flags: I2C_M_RD, len: EDID_BLOCK as u16, buf: edid.as_mut_ptr() },
+    ];
+    let mut transfer = I2cTransfer { messages: messages.as_mut_ptr(), count: 2 };
+    // SAFETY: the messages and their buffers outlive the call, and each `len` is its buffer's size.
+    if unsafe { libc::ioctl(bus.as_raw_fd(), I2C_RDWR as _, &mut transfer) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(edid)
 }
 
 fn attempt<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
@@ -290,6 +368,14 @@ fn ddc_get(bus: &mut File) -> io::Result<(u32, u32)> {
     parse_reply(&r).ok_or_else(|| ErrorKind::InvalidData.into())
 }
 
+/// Whether a write took effect, from the reply after it and the level before it.
+fn moved(reply: io::Result<(u32, u32)>, before: u32) -> io::Result<()> {
+    match reply?.0 {
+        now if now == before => Err(ErrorKind::Unsupported.into()),
+        _ => Ok(()),
+    }
+}
+
 fn ddc_set(bus: &mut File, v: u16) -> io::Result<()> {
     let [hi, lo] = v.to_be_bytes();
     bus.write_all(&message(&[0x03, VCP_BRIGHTNESS, hi, lo]))?;
@@ -316,6 +402,26 @@ mod tests {
         r[9] = 0x4c;
         assert_eq!(parse_reply(&r), None, "bad checksum");
         assert_eq!(parse_reply(&[0; 11]), None, "no answer");
+    }
+
+    #[test]
+    fn identical_displays_without_serials_are_ambiguous() {
+        let (a, b) = ([1; EDID_BLOCK], [2; EDID_BLOCK]);
+        assert!(is_unique(&a, &[a, b]));
+        assert!(!is_unique(&a, &[a, b, a]));
+        assert_eq!(first_block(&[]), None, "no EDID");
+        assert_eq!(first_block(&[1; 256]), Some(a), "extension blocks are left out");
+    }
+
+    #[test]
+    fn locked_brightness_is_noticed() {
+        assert!(moved(Ok((60, 100)), 100).is_ok());
+        assert!(moved(Ok((59, 100)), 100).is_ok(), "rounded by the display");
+        assert_eq!(moved(Ok((100, 100)), 100).unwrap_err().kind(), ErrorKind::Unsupported);
+        assert_eq!(
+            moved(Err(ErrorKind::InvalidData.into()), 100).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
     }
 
     #[test]
